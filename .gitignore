@@ -1,0 +1,4 @@
+.DS_Store
+.venv
+/footage/output/
+__pycache__
