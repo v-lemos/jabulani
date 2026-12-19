@@ -190,6 +190,7 @@ class _Tracklet:
     points: List[_TrackletPoint] = field(default_factory=list)
     score: float = 0.0
     is_moving: bool = False
+    is_airborne_motion: bool = False
     net_disp: float = 0.0
     path_disp: float = 0.0
     yolo_count: int = 0
@@ -216,6 +217,7 @@ def _suppress_static_fps(
     fps_scale = min(1.0, 30.0 / max(1.0, fps))
     mot_thresh = 14.0 * fps_scale
     mot_moving = 16.0 * fps_scale
+    look_max = max(6, int(round(0.40 * fps)))
 
     # Fixed world-coordinate anchor per chain so slow-moving dribbles never get chained as static
     active_chains: List[dict] = []
@@ -268,11 +270,6 @@ def _suppress_static_fps(
     for ch in active_chains:
         finished_chains.append(ch["members"])
 
-    moving_yolo_at = [
-        any(d.source != "motion" and d.motion_energy >= mot_moving for d in frame_detections[t])
-        for t in range(n)
-    ]
-
     for members in finished_chains:
         if len(members) < min_cluster_len:
             continue
@@ -297,15 +294,27 @@ def _suppress_static_fps(
         if max_rad > 10.5:
             continue
 
-        has_competing_ball = sum(1 for t, _, _ in members if moving_yolo_at[t]) >= 3
+        competing_frames = 0
+        for mt, mi, _ in members:
+            mdet = frame_detections[mt][mi]
+            if any(
+                d.source != "motion"
+                and d.conf >= 0.35
+                and d.in_person == "none"
+                and d.motion_energy >= mot_moving
+                and math.hypot(d.x - mdet.x, d.y - mdet.y) > 120.0
+                for d in frame_detections[mt]
+            ):
+                competing_frames += 1
+        has_competing_ball = competing_frames >= 3
         connected_moving = False
         if not has_competing_ball:
-            for look in range(1, 5):
+            for look in range(1, look_max + 1):
                 if t0 - look >= 0:
                     m_inv = compose_transforms(cam_transforms, t0, t0 - look)
                     px, py = transform_point(m_inv, d0.x, d0.y)
                     if any(
-                        d.source != "motion" and d.motion_energy >= mot_moving and math.hypot(d.x - px, d.y - py) <= 55.0
+                        d.source != "motion" and d.motion_energy >= mot_moving and math.hypot(d.x - px, d.y - py) <= 65.0
                         for d in frame_detections[t0 - look]
                     ):
                         connected_moving = True
@@ -314,7 +323,7 @@ def _suppress_static_fps(
                     m_fwd = compose_transforms(cam_transforms, t1, t1 + look)
                     px, py = transform_point(m_fwd, d1.x, d1.y)
                     if any(
-                        d.source != "motion" and d.motion_energy >= mot_moving and math.hypot(d.x - px, d.y - py) <= 55.0
+                        d.source != "motion" and d.motion_energy >= mot_moving and math.hypot(d.x - px, d.y - py) <= 65.0
                         for d in frame_detections[t1 + look]
                     ):
                         connected_moving = True
@@ -375,6 +384,8 @@ def _build_tracklets(
     diag = math.hypot(width, height)
     max_speed = 1.05 * diag / fps
     max_gap = max(3, int(round(0.16 * fps)))
+    mot_static = 10.0 * min(1.0, 30.0 / max(1.0, fps))
+    max_motion_tail = max(12, int(round(1.2 * fps)))
 
     @dataclass
     class _OpenTrack:
@@ -413,12 +424,13 @@ def _build_tracklets(
             dt = t - tr.points[-1].frame
             if dt <= 0 or dt > max_gap:
                 continue
+            dt_30 = dt * (30.0 / fps)
             pred_x = tr.wx + tr.vx * dt
             pred_y = tr.wy + tr.vy * dt
             speed = math.hypot(tr.vx, tr.vy)
             # Gate relative to last known position (kick-tolerant) AND prediction
-            pos_gate = min(max_speed * dt + 22.0, max(48.0, (speed + 20.0) * dt + 24.0))
-            pred_gate = max(44.0, 22.0 * dt + 0.35 * speed * dt)
+            pos_gate = min(max_speed * dt + 22.0, max(44.0, speed * dt + 18.0 * dt_30 + 22.0))
+            pred_gate = max(36.0, 18.0 * dt_30 + 0.35 * speed * dt)
 
             best_yi = -1
             best_score = -1e9
@@ -433,18 +445,23 @@ def _build_tracklets(
             for yi, det in enumerate(yolo_cands):
                 if yi in used_yolo:
                     continue
-                if dt >= 3 and det.conf < 0.15:
+                is_fast_open = (det.in_person == "none" and det.motion_energy >= 35.0)
+                if dt >= 3 and det.conf < 0.15 and not is_fast_open:
                     continue
-                if det.in_person == "upper" and det.conf < 0.20:
+                if det.in_person == "upper" and det.conf < (0.45 if dt >= 4 else 0.20):
                     continue
-                if trailing_weak_yolo >= 2 and det.conf < 0.14:
+                if trailing_weak_yolo >= 2 and det.conf < 0.14 and not is_fast_open:
                     continue
                 d_pos = math.hypot(det.x - tr.wx, det.y - tr.wy)
                 d_pred = math.hypot(det.x - pred_x, det.y - pred_y)
                 if d_pos > pos_gate:
                     continue
+                if det.motion_energy < mot_static and det.conf < 0.50 and (d_pos > 24.0 or d_pred > 30.0):
+                    continue
+                if det.in_person != "none" and det.conf < 0.22 and d_pred > max(26.0, 1.5 * speed * dt + 14.0):
+                    continue
                 # Allow kicks (larger d_pred) if close to last position, otherwise stay near pred
-                if d_pred > pred_gate and d_pos > max(45.0, 24.0 * dt):
+                if d_pred > pred_gate and d_pos > max(40.0, 20.0 * dt_30):
                     continue
 
                 score = 1.6 * det.conf - 1.1 * (d_pred / max(1.0, pred_gate))
@@ -472,19 +489,29 @@ def _build_tracklets(
                 else:
                     tr.vx = 0.45 * tr.vx + 0.55 * nvx
                     tr.vy = 0.45 * tr.vy + 0.55 * nvy
+                tr.vx = float(np.clip(tr.vx, -max_speed, max_speed))
+                tr.vy = float(np.clip(tr.vy, -max_speed, max_speed))
                 tr.wx, tr.wy = det.x, det.y
                 tr.last_box_diag = math.hypot(det.bw, det.bh)
                 tr.points.append(_TrackletPoint(frame=t, det=det))
             elif (
                 dt <= 2
-                and sum(1 for p in tr.points if p.det.source != "motion") >= 3
-                and sum(1 for p in tr.points[-12:] if p.det.source == "motion") < 12
+                and (
+                    sum(1 for p in tr.points if p.det.source != "motion") >= 2
+                    or any(
+                        p.det.source != "motion"
+                        and p.det.in_person == "none"
+                        and p.det.motion_energy >= 40.0
+                        for p in tr.points
+                    )
+                )
+                and sum(1 for p in tr.points[-max_motion_tail:] if p.det.source == "motion") < max_motion_tail
             ):
                 # Multi-step motion-blob extension for airborne/cluttered segments
                 grav = 0.65 * (30.0 / fps) ** 2
                 g_pred_y = pred_y + (0.5 * grav * dt * dt if tr.wy < height * 0.65 and abs(tr.vy) > 1.5 else 0.0)
                 best_m: Optional[Detection] = None
-                best_md = 22.0
+                best_md = 20.0
                 for md in motion_cands:
                     if md.in_person != "none" or md.motion_energy < 35.0:
                         continue
@@ -496,8 +523,8 @@ def _build_tracklets(
                     updated_tracks.add(tr.tid)
                     nvx = (best_m.x - tr.wx) / float(dt)
                     nvy = (best_m.y - tr.wy) / float(dt)
-                    tr.vx = 0.65 * tr.vx + 0.35 * nvx
-                    tr.vy = 0.65 * tr.vy + 0.35 * nvy
+                    tr.vx = float(np.clip(0.65 * tr.vx + 0.35 * nvx, -max_speed, max_speed))
+                    tr.vy = float(np.clip(0.65 * tr.vy + 0.35 * nvy, -max_speed, max_speed))
                     tr.wx, tr.wy = best_m.x, best_m.y
                     tr.points.append(_TrackletPoint(frame=t, det=best_m))
 
@@ -542,6 +569,7 @@ def _build_tracklets(
                 len(tr.points) > 1
                 and tr.points[-1].det.source != "motion"
                 and tr.points[-1].det.conf < 0.14
+                and not (tr.points[-1].det.in_person == "none" and tr.points[-1].det.motion_energy >= 35.0)
             ):
                 tr.points.pop()
 
@@ -598,6 +626,180 @@ def _build_tracklets(
 
     scored.sort(key=lambda tr: (tr.start_frame, tr.end_frame))
     return scored
+
+
+def _extract_airborne_motion_tracklets(
+    frame_detections: Sequence[List[Detection]],
+    existing_tracklets: Sequence[_Tracklet],
+    cam_transforms: Sequence[Optional[np.ndarray]],
+    width: int,
+    height: int,
+    fps: float,
+    next_tid: int,
+) -> List[_Tracklet]:
+    """Recover smooth parabolic pure-motion airborne ball arcs missed by YOLO."""
+    n = len(frame_detections)
+    fps = max(1.0, float(fps))
+    diag = math.hypot(width, height)
+    max_speed = 1.05 * diag / fps
+    max_gap = max(5, int(round(0.20 * fps)))
+    min_pts = max(8, int(round(0.28 * fps)))
+    min_span = max(8, int(round(0.28 * fps)))
+    grav_pred = 0.65 * (30.0 / fps) ** 2
+    g_min = -0.10 * (30.0 / fps) ** 2
+    g_max = 2.40 * (30.0 / fps) ** 2
+
+    # Index strong YOLO tracklet positions per frame to avoid duplicating real YOLO tracks
+    strong_yolo_pos: Dict[int, List[Tuple[float, float]]] = {}
+    for tr in existing_tracklets:
+        if tr.yolo_count >= 4:
+            for pt in tr.points:
+                strong_yolo_pos.setdefault(pt.frame, []).append((pt.det.x, pt.det.y))
+
+    @dataclass
+    class _MotTrack:
+        points: List[_TrackletPoint]
+        wx: float
+        wy: float
+        vx: float
+        vy: float
+
+    open_tracks: List[_MotTrack] = []
+    finished: List[List[_TrackletPoint]] = []
+
+    for t in range(n):
+        m = cam_transforms[t] if t < len(cam_transforms) else None
+        for tr in open_tracks:
+            tr.wx, tr.wy = transform_point(m, tr.wx, tr.wy)
+            tr.vx, tr.vy = transform_velocity(m, tr.vx, tr.vy)
+
+        cands = [
+            d for d in frame_detections[t]
+            if d.source == "motion"
+            and d.in_person == "none"
+            and d.motion_energy >= 42.0
+            and d.y < height * 0.68
+        ]
+        open_tracks.sort(key=lambda tr: len(tr.points), reverse=True)
+        used = set()
+
+        for tr in open_tracks:
+            dt = t - tr.points[-1].frame
+            if dt <= 0 or dt > max_gap:
+                continue
+            dt_30 = dt * (30.0 / fps)
+            speed = math.hypot(tr.vx, tr.vy)
+            pred_x = tr.wx + tr.vx * dt
+            pred_y = tr.wy + tr.vy * dt + (0.5 * grav_pred * dt * dt if len(tr.points) >= 2 else 0.0)
+            gate = max(20.0, 16.0 * dt_30 + 0.35 * speed * dt)
+
+            best_i = -1
+            best_d = gate
+            for i, d in enumerate(cands):
+                if i in used:
+                    continue
+                dd = math.hypot(d.x - pred_x, d.y - pred_y)
+                if dd <= best_d:
+                    best_d = dd
+                    best_i = i
+            if best_i >= 0:
+                d = cands[best_i]
+                used.add(best_i)
+                nvx = (d.x - tr.wx) / float(dt)
+                nvy = (d.y - tr.wy) / float(dt)
+                if len(tr.points) == 1:
+                    tr.vx, tr.vy = nvx, nvy
+                else:
+                    tr.vx = 0.50 * tr.vx + 0.50 * nvx
+                    tr.vy = 0.50 * tr.vy + 0.50 * nvy
+                tr.vx = float(np.clip(tr.vx, -max_speed, max_speed))
+                tr.vy = float(np.clip(tr.vy, -max_speed, max_speed))
+                tr.wx, tr.wy = d.x, d.y
+                tr.points.append(_TrackletPoint(frame=t, det=d))
+
+        for i, d in enumerate(cands):
+            if i not in used:
+                open_tracks.append(
+                    _MotTrack(
+                        points=[_TrackletPoint(frame=t, det=d)],
+                        wx=d.x,
+                        wy=d.y,
+                        vx=0.0,
+                        vy=0.0,
+                    )
+                )
+
+        still_open = []
+        for tr in open_tracks:
+            if t - tr.points[-1].frame >= max_gap:
+                finished.append(tr.points)
+            else:
+                still_open.append(tr)
+        open_tracks = still_open
+
+    for tr in open_tracks:
+        finished.append(tr.points)
+
+    recovered: List[_Tracklet] = []
+    tid = next_tid
+    for pts in finished:
+        if len(pts) < min_pts:
+            continue
+        span = pts[-1].frame - pts[0].frame
+        if span < min_span:
+            continue
+
+        # Reject if overlapping a strong YOLO tracklet on > 50% of frames
+        overlap = 0
+        for pt in pts:
+            refs = strong_yolo_pos.get(pt.frame)
+            if refs and any(math.hypot(pt.det.x - rx, pt.det.y - ry) <= 40.0 for rx, ry in refs):
+                overlap += 1
+        if overlap > 0.5 * len(pts):
+            continue
+
+        end_f = pts[-1].frame
+        ts = np.array([float(pt.frame - end_f) for pt in pts], dtype=np.float64)
+        wpts = []
+        for pt in pts:
+            mc = compose_transforms(cam_transforms, pt.frame, end_f)
+            wpts.append(transform_point(mc, pt.det.x, pt.det.y))
+        xs = np.array([p[0] for p in wpts], dtype=np.float64)
+        ys = np.array([p[1] for p in wpts], dtype=np.float64)
+
+        net_disp = math.hypot(xs[-1] - xs[0], ys[-1] - ys[0])
+        path_disp = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+        vert_span = float(np.ptp(ys))
+        if path_disp < 45.0 or (net_disp < 35.0 and vert_span < 35.0):
+            continue
+
+        # Fit x(t) linear and y(t) quadratic (ballistic arc)
+        cx = np.polyfit(ts, xs, 1)
+        rx = xs - np.polyval(cx, ts)
+        cy = np.polyfit(ts, ys, 2)
+        g_fit = 2.0 * float(cy[0])
+        if not (g_min <= g_fit <= g_max):
+            continue
+        ry = ys - np.polyval(cy, ts)
+        rms = float(np.sqrt(np.mean(rx ** 2 + ry ** 2)))
+        if rms > 5.0:
+            continue
+
+        tr = _Tracklet(
+            tid=tid,
+            points=pts,
+            score=min(7.5, 0.35 * len(pts) + 1.0),
+            is_moving=True,
+            is_airborne_motion=True,
+            net_disp=net_disp,
+            path_disp=path_disp,
+            yolo_count=0,
+            max_yolo_conf=0.0,
+        )
+        recovered.append(tr)
+        tid += 1
+
+    return recovered
 
 
 def _sample_bridge_curve(
@@ -702,6 +904,13 @@ def solve_trajectory(
 
     static_flags = _suppress_static_fps(frame_detections, cam_transforms, fps)
     tracklets = _build_tracklets(frame_detections, static_flags, cam_transforms, width, height, fps)
+    next_tid = (max(tr.tid for tr in tracklets) + 1) if tracklets else 0
+    air_tracklets = _extract_airborne_motion_tracklets(
+        frame_detections, tracklets, cam_transforms, width, height, fps, next_tid
+    )
+    if air_tracklets:
+        tracklets.extend(air_tracklets)
+        tracklets.sort(key=lambda tr: (tr.start_frame, tr.end_frame))
 
     positions: List[Optional[Tuple[float, float]]] = [None] * n
     statuses: List[str] = ["none"] * n
@@ -710,12 +919,23 @@ def solve_trajectory(
     if not tracklets:
         return positions, statuses, confidences, []
 
-    # Precompute endpoint coordinates and velocities in each tracklet's local end/start frame
+    # Precompute endpoint coordinates, velocities, and tracklet quality metadata
     end_vels = [_estimate_velocity(tr.points, cam_transforms, from_end=True) for tr in tracklets]
     start_vels = [_estimate_velocity(tr.points, cam_transforms, from_end=False) for tr in tracklets]
+    trk_med_conf = [
+        float(np.median([p.det.conf for p in tr.points if p.det.source != "motion"]))
+        if tr.yolo_count > 0
+        else 0.0
+        for tr in tracklets
+    ]
+    trk_person_frac = [
+        sum(1 for p in tr.points if p.det.in_person != "none") / float(max(1, len(tr.points)))
+        for tr in tracklets
+    ]
 
     max_link_frames = max(10, int(round(2.5 * fps)))
-    short_gap_thresh = max(10, int(round(0.40 * fps)))
+    short_gap_thresh = max(6, int(round(0.25 * fps)))
+    bridge_min_strong = max(12, int(round(0.50 * fps)))
     long_gap_thresh = max(24, int(round(1.0 * fps)))
     m_count = len(tracklets)
 
@@ -740,10 +960,20 @@ def solve_trajectory(
             if dt > max_link_frames:
                 break
             if dt > short_gap_thresh and (
-                ti.score < 2.0 or tj.score < 2.0 or ti.max_yolo_conf < 0.30 or tj.max_yolo_conf < 0.30
+                ti.score < 2.0
+                or tj.score < 2.0
+                or (not ti.is_airborne_motion and ti.max_yolo_conf < 0.28 and not (ti.is_moving and len(ti.points) >= 8))
+                or (not tj.is_airborne_motion and tj.max_yolo_conf < 0.28 and not (tj.is_moving and len(tj.points) >= 8))
             ):
                 continue
-            if dt > long_gap_thresh and (ti.yolo_count < 3 or tj.yolo_count < 3 or ti.score < 3.5 or tj.score < 3.5):
+            if dt > bridge_min_strong and (ti.score < 3.5 or tj.score < 3.5):
+                continue
+            if dt > long_gap_thresh and (
+                (not ti.is_airborne_motion and ti.yolo_count < 3 and not (ti.is_moving and len(ti.points) >= 8))
+                or (not tj.is_airborne_motion and tj.yolo_count < 3 and not (tj.is_moving and len(tj.points) >= 8))
+                or ti.score < 3.5
+                or tj.score < 3.5
+            ):
                 continue
 
             m_ab = compose_transforms(cam_transforms, t_a, t_b)
@@ -754,9 +984,26 @@ def solve_trajectory(
             vx1, vy1 = start_vels[j]
 
             dist = math.hypot(x1 - x0, y1 - y0)
+            if (
+                dt > short_gap_thresh
+                and dist > 45.0
+                and not tj.is_airborne_motion
+                and trk_med_conf[j] < 0.25
+                and trk_person_frac[j] >= 0.65
+            ):
+                continue
             if dist > max_speed * dt + 30.0:
                 continue
             if dt <= 4 and dist > max_speed * dt * 0.85 + 25.0 and not near_kick:
+                continue
+            speed0 = math.hypot(vx0, vy0)
+            if (
+                dt >= 4
+                and pb.source != "motion"
+                and pb.conf < 0.25
+                and not (pb.in_person == "none" and pb.motion_energy >= 35.0 and trk_person_frac[j] < 0.35)
+                and dist > max(45.0, 1.8 * speed0 * dt + 24.0)
+            ):
                 continue
 
             xs, ys, vel_err = _sample_bridge_curve(
@@ -777,10 +1024,22 @@ def solve_trajectory(
                 ):
                     support += 1
 
-            gap_pen = 0.08 * dt + 0.004 * (dt ** 2) / max(1.0, fps / 30.0)
-            vel_scale = 0.04 if near_kick else 0.09
-            vel_pen = min(4.0, vel_scale * vel_err)
-            support_bonus = min(gap_pen * 0.65, 0.45 * support)
+            if (
+                dt > short_gap_thresh
+                and dist > 100.0
+                and support <= 1
+                and trk_person_frac[j] >= 0.65
+                and (tj.yolo_count <= 4 or tj.score < 5.5)
+            ):
+                continue
+
+            dt_s = dt / fps
+            gap_pen = 1.4 + 3.2 * dt_s
+            vel_err_30 = vel_err * (fps / 30.0)
+            vel_scale = 0.12 if near_kick else 0.22
+            vel_pen = min(14.0, vel_scale * vel_err_30)
+            support_s = support * (30.0 / fps)
+            support_bonus = min(gap_pen * 0.65, 0.45 * support_s)
             edge_score = -gap_pen - vel_pen + support_bonus
 
             cand_total = dp[i] + edge_score + tj.score
@@ -831,7 +1090,6 @@ def solve_trajectory(
     # Bridge gaps between consecutive selected tracklets
     max_bridge_base = max(6, int(round(0.75 * fps)))
     max_bridge_supported = max(10, int(round(2.0 * fps)))
-    bridge_min_strong = max(12, int(round(0.50 * fps)))
     recovery_targets: List[Tuple[int, float, float]] = []
 
     for c_idx in range(len(chain_indices) - 1):
@@ -848,7 +1106,10 @@ def solve_trajectory(
             continue
 
         support, _ = edge_bridge_cache.get((i, j), (0, 0.0))
-        strong_ends = min(ti.score, tj.score) >= 3.5 and min(ti.yolo_count, tj.yolo_count) >= 3
+        strong_ends = min(ti.score, tj.score) >= 3.5 and (
+            (ti.yolo_count >= 3 or ti.is_airborne_motion or (ti.is_moving and len(ti.points) >= 8))
+            and (tj.yolo_count >= 3 or tj.is_airborne_motion or (tj.is_moving and len(tj.points) >= 8))
+        )
         allowed_gap = max_bridge_supported if (support >= 4 and strong_ends) else max_bridge_base
 
         # Check for genuine off-screen excursion (exited & re-entered near same frame border)
