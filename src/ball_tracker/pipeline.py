@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import math
 import os
+import pickle
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from .detector import BallDetector, Detection, PersonBox, annotate_detections, d
 from .tracker import OnlineGuide, solve_trajectory
 from .video import FastVideoWriter, render_frame
 
+CACHE_VERSION = 1
+
 
 @dataclass
 class TrackerConfig:
@@ -40,6 +43,117 @@ class TrackerConfig:
     keep_audio: bool = True
     csv_path: Optional[str] = None
     max_frames: Optional[int] = None
+    cache_path: Optional[str] = None
+    refresh_cache: bool = False
+    enable_recovery: bool = True
+    render_video: bool = True
+
+
+def _save_pass1_cache(
+    cache_path: str,
+    cfg: TrackerConfig,
+    width: int,
+    height: int,
+    fps: float,
+    frame_detections: List[List[Detection]],
+    frame_persons: List[List[PersonBox]],
+    cam_transforms: List[Optional[np.ndarray]],
+    cam_shifts: List[Tuple[float, float, float]],
+) -> float:
+    """Atomically save Pass 1 detections, person boxes, and camera transforms to disk."""
+    cache_dir = os.path.dirname(os.path.abspath(cache_path))
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    payload = {
+        "version": CACHE_VERSION,
+        "source": cfg.source,
+        "source_basename": os.path.basename(cfg.source),
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "n_frames": len(frame_detections),
+        "config": {
+            "model_path": cfg.model_path,
+            "conf": cfg.conf,
+            "global_imgsz": cfg.global_imgsz,
+            "local_roi": cfg.local_roi,
+            "local_imgsz": cfg.local_imgsz,
+            "global_interval": cfg.global_interval,
+            "scan_all_frames": cfg.scan_all_frames,
+            "max_frames": cfg.max_frames,
+        },
+        "frame_detections": [
+            [
+                (d.x, d.y, d.conf, d.bw, d.bh, d.source, d.motion_energy, d.in_person)
+                for d in dets
+            ]
+            for dets in frame_detections
+        ],
+        "frame_persons": frame_persons,
+        "cam_transforms": cam_transforms,
+        "cam_shifts": cam_shifts,
+    }
+    tmp_path = f"{cache_path}.tmp"
+    with open(tmp_path, "wb") as fh:
+        pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp_path, cache_path)
+    return os.path.getsize(cache_path) / (1024.0 * 1024.0)
+
+
+def _load_pass1_cache(
+    cache_path: str,
+    cfg: TrackerConfig,
+    width: int,
+    height: int,
+    fps: float,
+) -> Tuple[
+    List[List[Detection]],
+    List[List[PersonBox]],
+    List[Optional[np.ndarray]],
+    List[Tuple[float, float, float]],
+]:
+    """Load and validate a Pass 1 cache file."""
+    with open(cache_path, "rb") as fh:
+        payload = pickle.load(fh)
+
+    if not isinstance(payload, dict) or payload.get("version") != CACHE_VERSION:
+        raise ValueError(
+            f"Unsupported cache format/version in {cache_path}; rerun with --refresh-cache"
+        )
+    if payload.get("width") != width or payload.get("height") != height:
+        raise ValueError(
+            f"Cache dimensions {payload.get('width')}x{payload.get('height')} do not match "
+            f"{cfg.source} ({width}x{height}); rerun with --refresh-cache"
+        )
+    cached_base = payload.get("source_basename")
+    curr_base = os.path.basename(cfg.source)
+    if cached_base and cached_base != curr_base:
+        print(f"[WARN] Cache was built for '{cached_base}', loading for '{curr_base}'")
+    cached_fps = float(payload.get("fps", fps))
+    if abs(cached_fps - fps) > 0.5:
+        print(f"[WARN] Cache FPS ({cached_fps:.2f}) differs from video FPS ({fps:.2f})")
+
+    frame_detections = [
+        [Detection(*row) for row in det_rows]
+        for det_rows in payload["frame_detections"]
+    ]
+    frame_persons = payload["frame_persons"]
+    cam_transforms = payload["cam_transforms"]
+    cam_shifts = payload["cam_shifts"]
+
+    if cfg.max_frames is not None:
+        if cfg.max_frames < len(frame_detections):
+            frame_detections = frame_detections[: cfg.max_frames]
+            frame_persons = frame_persons[: cfg.max_frames]
+            cam_transforms = cam_transforms[: cfg.max_frames]
+            cam_shifts = cam_shifts[: cfg.max_frames]
+        elif cfg.max_frames > len(frame_detections):
+            print(
+                f"[WARN] Requested max_frames={cfg.max_frames} exceeds cached frames "
+                f"({len(frame_detections)})"
+            )
+
+    return frame_detections, frame_persons, cam_transforms, cam_shifts
 
 
 def _process_pass1_frame(
@@ -133,114 +247,149 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
     if width <= 0 or height <= 0:
         raise RuntimeError(f"Invalid video dimensions: {width}x{height}")
 
-    detector = BallDetector(
-        model_path=cfg.model_path,
-        device=cfg.device,
-        ball_class=cfg.ball_class,
-        local_roi_size=cfg.local_roi,
-        local_imgsz=cfg.local_imgsz,
-        global_imgsz=cfg.global_imgsz,
-        conf=cfg.conf,
-    )
-    print(
-        f"[INIT] {cfg.source} ({width}x{height} @ {fps:.2f}fps, ~{reported_frames} frames) | "
-        f"model={cfg.model_path} | device={detector.device} | ball_cls={detector.ball_class}"
-    )
+    detector: Optional[BallDetector] = None
 
-    cam_est = CameraMotionEstimator(target_width=640)
-    guide = OnlineGuide(width, height, fps)
-    global_interval_frames = max(1, min(15, int(round(cfg.global_interval * fps))))
+    def _get_detector() -> BallDetector:
+        nonlocal detector
+        if detector is None:
+            detector = BallDetector(
+                model_path=cfg.model_path,
+                device=cfg.device,
+                ball_class=cfg.ball_class,
+                local_roi_size=cfg.local_roi,
+                local_imgsz=cfg.local_imgsz,
+                global_imgsz=cfg.global_imgsz,
+                conf=cfg.conf,
+            )
+        return detector
 
-    frame_detections: List[List[Detection]] = []
-    frame_persons: List[List[PersonBox]] = []
-    cam_transforms: List[Optional[np.ndarray]] = []
-    cam_shifts: List[Tuple[float, float, float]] = []
-
-    # --- PASS 1: Streaming 3-frame buffer detection & camera motion ---
-    cap = cv2.VideoCapture(cfg.source)
-    ok, f0 = cap.read()
-    if not ok:
-        cap.release()
-        raise RuntimeError("Failed to read first frame from input video")
-
-    buf: List[Optional[np.ndarray]] = [None, f0, None]
-    m_curr: Optional[np.ndarray] = None
-    cam_transforms.append(None)
-    cam_shifts.append((0.0, 0.0, 0.0))
-
-    ok_next, f_next = cap.read()
-    if ok_next and (cfg.max_frames is None or cfg.max_frames > 1):
-        buf[2] = f_next
-        m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(f0, f_next)
-        cam_transforms.append(m_next)
-        cam_shifts.append((dx_n, dy_n, inl_n))
-    else:
-        m_next = None
-
-    idx = 0
-    last_global = -10**9
-    while buf[1] is not None:
-        if cfg.max_frames is not None and idx >= cfg.max_frames:
-            break
-
-        dets, persons, last_global = _process_pass1_frame(
-            idx=idx,
-            f_prev=buf[0],
-            f_curr=buf[1],
-            f_next=buf[2],
-            m_prev=m_curr,
-            m_next_fwd=m_next,
-            detector=detector,
-            guide=guide,
-            global_interval_frames=global_interval_frames,
-            last_global_frame=last_global,
-            scan_all_frames=cfg.scan_all_frames,
+    use_cache = bool(cfg.cache_path and os.path.isfile(cfg.cache_path) and not cfg.refresh_cache)
+    if use_cache:
+        assert cfg.cache_path is not None
+        print(
+            f"[INIT] {cfg.source} ({width}x{height} @ {fps:.2f}fps, ~{reported_frames} frames) | "
+            f"loaded Pass 1 cache: {cfg.cache_path}"
         )
-        frame_detections.append(dets)
-        frame_persons.append(persons)
+        frame_detections, frame_persons, cam_transforms, cam_shifts = _load_pass1_cache(
+            cfg.cache_path, cfg, width, height, fps
+        )
+        n_frames = len(frame_detections)
+    else:
+        det = _get_detector()
+        print(
+            f"[INIT] {cfg.source} ({width}x{height} @ {fps:.2f}fps, ~{reported_frames} frames) | "
+            f"model={cfg.model_path} | device={det.device} | ball_cls={det.ball_class}"
+        )
 
-        idx += 1
-        if idx % 50 == 0:
-            print(f"  [Pass 1] Processed {idx}/{reported_frames} frames...")
+        cam_est = CameraMotionEstimator(target_width=640)
+        guide = OnlineGuide(width, height, fps)
+        global_interval_frames = max(1, min(15, int(round(cfg.global_interval * fps))))
 
-        if buf[2] is None or (cfg.max_frames is not None and idx >= cfg.max_frames):
-            break
+        frame_detections = []
+        frame_persons = []
+        cam_transforms = []
+        cam_shifts = []
 
-        # Advance sliding window
-        buf[0] = buf[1]
-        buf[1] = buf[2]
-        m_curr = m_next
+        # --- PASS 1: Streaming 3-frame buffer detection & camera motion ---
+        cap = cv2.VideoCapture(cfg.source)
+        ok, f0 = cap.read()
+        if not ok:
+            cap.release()
+            raise RuntimeError("Failed to read first frame from input video")
 
-        if cfg.max_frames is not None and idx + 1 >= cfg.max_frames:
-            buf[2] = None
-            m_next = None
+        buf: List[Optional[np.ndarray]] = [None, f0, None]
+        m_curr: Optional[np.ndarray] = None
+        cam_transforms.append(None)
+        cam_shifts.append((0.0, 0.0, 0.0))
+
+        ok_next, f_next = cap.read()
+        if ok_next and (cfg.max_frames is None or cfg.max_frames > 1):
+            buf[2] = f_next
+            m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(f0, f_next)
+            cam_transforms.append(m_next)
+            cam_shifts.append((dx_n, dy_n, inl_n))
         else:
-            ok_more, f_more = cap.read()
-            if ok_more:
-                buf[2] = f_more
-                m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(buf[1], f_more)
-                cam_transforms.append(m_next)
-                cam_shifts.append((dx_n, dy_n, inl_n))
-            else:
+            m_next = None
+
+        idx = 0
+        last_global = -10**9
+        while buf[1] is not None:
+            if cfg.max_frames is not None and idx >= cfg.max_frames:
+                break
+
+            dets, persons, last_global = _process_pass1_frame(
+                idx=idx,
+                f_prev=buf[0],
+                f_curr=buf[1],
+                f_next=buf[2],
+                m_prev=m_curr,
+                m_next_fwd=m_next,
+                detector=det,
+                guide=guide,
+                global_interval_frames=global_interval_frames,
+                last_global_frame=last_global,
+                scan_all_frames=cfg.scan_all_frames,
+            )
+            frame_detections.append(dets)
+            frame_persons.append(persons)
+
+            idx += 1
+            if idx % 50 == 0:
+                print(f"  [Pass 1] Processed {idx}/{reported_frames} frames...")
+
+            if buf[2] is None or (cfg.max_frames is not None and idx >= cfg.max_frames):
+                break
+
+            # Advance sliding window
+            buf[0] = buf[1]
+            buf[1] = buf[2]
+            m_curr = m_next
+
+            if cfg.max_frames is not None and idx + 1 >= cfg.max_frames:
                 buf[2] = None
                 m_next = None
+            else:
+                ok_more, f_more = cap.read()
+                if ok_more:
+                    buf[2] = f_more
+                    m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(buf[1], f_more)
+                    cam_transforms.append(m_next)
+                    cam_shifts.append((dx_n, dy_n, inl_n))
+                else:
+                    buf[2] = None
+                    m_next = None
 
-    cap.release()
-    n_frames = len(frame_detections)
-    cam_transforms = cam_transforms[:n_frames]
-    cam_shifts = cam_shifts[:n_frames]
+        cap.release()
+        n_frames = len(frame_detections)
+        cam_transforms = cam_transforms[:n_frames]
+        cam_shifts = cam_shifts[:n_frames]
+
+        if cfg.cache_path:
+            size_mb = _save_pass1_cache(
+                cfg.cache_path,
+                cfg,
+                width,
+                height,
+                fps,
+                frame_detections,
+                frame_persons,
+                cam_transforms,
+                cam_shifts,
+            )
+            print(f"  [CACHE] Saved Pass 1 detections -> {cfg.cache_path} ({size_mb:.2f} MB)")
 
     # --- PASS 1.5: Solve trajectory + targeted zoomed recovery on short gaps ---
     positions, statuses, confidences, recovery_targets = solve_trajectory(
         frame_detections, frame_persons, cam_transforms, width, height, fps
     )
 
-    if recovery_targets:
+    if cfg.enable_recovery and recovery_targets:
         # Cap recovery reads to <= 60 frames so Pass 1.5 remains snappy
         if len(recovery_targets) > 60:
             step = max(1, len(recovery_targets) // 60)
             recovery_targets = recovery_targets[::step][:60]
 
+        det = _get_detector()
         target_map = {t: (px, py) for t, px, py in recovery_targets}
         cap = cv2.VideoCapture(cfg.source)
         recovered_hits = 0
@@ -250,7 +399,7 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
             if not ok:
                 continue
             px, py = target_map[t]
-            r_balls, r_persons = detector.detect_local(
+            r_balls, r_persons = det.detect_local(
                 frm, px, py, roi_size=288, conf=min(0.04, cfg.conf)
             )
             if r_balls:
@@ -264,46 +413,68 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
                 frame_detections, frame_persons, cam_transforms, width, height, fps
             )
 
-    # --- PASS 2: Stream input video once more and render smooth output ---
-    writer = FastVideoWriter(
-        cfg.output, fps, width, height, cfg.source if cfg.keep_audio else None
-    )
-    trail: deque = deque(maxlen=max(12, int(round(1.2 * fps))))
+    # --- PASS 2: Stream input video once more and render smooth output (optional) ---
     csv_rows = []
-    cap = cv2.VideoCapture(cfg.source)
-    try:
-        for t in range(n_frames):
-            ok, frm = cap.read()
-            if not ok:
-                break
-            m = cam_transforms[t] if t < len(cam_transforms) else None
-            if m is not None and trail:
-                trail = deque(
-                    [
-                        (
-                            int(round(transform_point(m, pt[0], pt[1])[0])),
-                            int(round(transform_point(m, pt[0], pt[1])[1])),
-                        )
-                        for pt in trail
-                    ],
-                    maxlen=trail.maxlen,
-                )
+    if cfg.render_video:
+        writer = FastVideoWriter(
+            cfg.output, fps, width, height, cfg.source if cfg.keep_audio else None
+        )
+        trail: deque = deque(maxlen=max(12, int(round(1.2 * fps))))
+        cap = cv2.VideoCapture(cfg.source)
+        try:
+            for t in range(n_frames):
+                ok, frm = cap.read()
+                if not ok:
+                    break
+                m = cam_transforms[t] if t < len(cam_transforms) else None
+                if m is not None and trail:
+                    trail = deque(
+                        [
+                            (
+                                int(round(transform_point(m, pt[0], pt[1])[0])),
+                                int(round(transform_point(m, pt[0], pt[1])[1])),
+                            )
+                            for pt in trail
+                        ],
+                        maxlen=trail.maxlen,
+                    )
 
+                pos = positions[t]
+                st = statuses[t]
+                cf = confidences[t]
+                if pos is not None:
+                    pt = (int(round(pos[0])), int(round(pos[1])))
+                    if trail and math.hypot(pt[0] - trail[-1][0], pt[1] - trail[-1][1]) > 180.0:
+                        trail.clear()
+                    trail.append(pt)
+                else:
+                    trail.clear()
+
+                dx, dy, inl = cam_shifts[t] if t < len(cam_shifts) else (0.0, 0.0, 0.0)
+                rendered = render_frame(frm, pos, st, cf, trail, t, n_frames, dx, dy)
+                writer.write(rendered)
+
+                csv_rows.append(
+                    (
+                        t,
+                        f"{pos[0]:.2f}" if pos is not None else "",
+                        f"{pos[1]:.2f}" if pos is not None else "",
+                        st,
+                        f"{cf:.3f}",
+                        f"{dx:.2f}",
+                        f"{dy:.2f}",
+                        f"{inl:.3f}",
+                    )
+                )
+        finally:
+            cap.release()
+            writer.release()
+    else:
+        for t in range(n_frames):
             pos = positions[t]
             st = statuses[t]
             cf = confidences[t]
-            if pos is not None:
-                pt = (int(round(pos[0])), int(round(pos[1])))
-                if trail and math.hypot(pt[0] - trail[-1][0], pt[1] - trail[-1][1]) > 180.0:
-                    trail.clear()
-                trail.append(pt)
-            else:
-                trail.clear()
-
             dx, dy, inl = cam_shifts[t] if t < len(cam_shifts) else (0.0, 0.0, 0.0)
-            rendered = render_frame(frm, pos, st, cf, trail, t, n_frames, dx, dy)
-            writer.write(rendered)
-
             csv_rows.append(
                 (
                     t,
@@ -316,9 +487,6 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
                     f"{inl:.3f}",
                 )
             )
-    finally:
-        cap.release()
-        writer.release()
 
     if cfg.csv_path:
         csv_dir = os.path.dirname(os.path.abspath(cfg.csv_path))
@@ -343,11 +511,13 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
         "none": n_none,
         "tracked_pct": 100.0 * (n_frames - n_none) / max(1, n_frames),
         "elapsed_s": elapsed,
-        "device": detector.device,
-        "output": cfg.output,
+        "device": detector.device if detector is not None else "cache",
+        "cache_used": use_cache,
+        "output": cfg.output if cfg.render_video else None,
     }
+    dest = f"-> {cfg.output}" if cfg.render_video else "(no video rendered)"
     print(
-        f"[DONE] {n_frames} frames in {elapsed:.1f}s -> {cfg.output}\n"
+        f"[DONE] {n_frames} frames in {elapsed:.1f}s {dest}\n"
         f"       YOLO={n_det} ({100*n_det/max(1,n_frames):.1f}%) | "
         f"Motion={n_mot} ({100*n_mot/max(1,n_frames):.1f}%) | "
         f"Interp={n_int} ({100*n_int/max(1,n_frames):.1f}%) | "

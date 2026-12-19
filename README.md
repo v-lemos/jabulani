@@ -21,6 +21,7 @@ High-recall, camera-motion-aware football (soccer) ball detection and tracking p
 │   └── yolov8n.pt            # Optional lightweight fallback
 ├── footage/
 │   ├── input/                # Input match clips (1.mp4 .. 6.mp4)
+│   ├── cache/                # Local Pass 1 detection caches (*.pkl, gitignored)
 │   └── output/
 │       └── baseline/         # Previous baseline outputs for reference
 └── requirements.txt
@@ -71,6 +72,31 @@ With diagnostic CSV export:
 python track.py footage/input/1.mp4 -o footage/output/1a.mp4 --csv /tmp/1a_diag.csv
 ```
 
+### Detection Caching (Fast Tracker Iteration)
+
+Nearly all runtime (~99%) is **Pass 1** (YOLO detection + camera motion estimation). Using `--cache` saves Pass 1 outputs—per-frame ball detections, person boxes, motion energy, and camera transforms—to a small `.pkl` file (gitignored under `footage/cache/`), so you can iterate on `tracker.py` across all clips in seconds without re-running YOLO.
+
+- **Build cache once while tracking & rendering:**
+  ```bash
+  python track.py footage/input/1.mp4 -o footage/output/1a.mp4 --device mps --cache footage/cache/1.pkl
+  ```
+- **Build caches only for all clips (leaves `footage/output/` untouched):**
+  ```bash
+  for i in 1 2 3 4 5 6; do
+    python track.py footage/input/${i}.mp4 --device mps --cache footage/cache/${i}.pkl --no-render --no-recovery
+  done
+  ```
+- **Instant tracker-only run (sub-second, skips YOLO & video encoding):**
+  ```bash
+  python track.py footage/input/1.mp4 --cache footage/cache/1.pkl --no-render --no-recovery --csv /tmp/1a_diag.csv
+  ```
+- **Re-render MP4 from cache (fast, skips Pass 1 YOLO):**
+  ```bash
+  python track.py footage/input/1.mp4 -o footage/output/1a.mp4 --device mps --cache footage/cache/1.pkl
+  ```
+  *(Pass `--no-recovery` to skip Pass 1.5 zoomed YOLO gap scans as well.)*
+- **When to refresh the cache:** Pass `--refresh-cache` whenever you change **Pass 1** itself (model weights, `--conf`, `--global-imgsz`, `--local-roi`, `--global-interval`, `--scan-all-frames`, `OnlineGuide`, or motion-map computation). Changes confined to `tracker.py`'s offline solver never require refreshing the cache.
+
 ### Key CLI Options
 
 | Option | Default | Description |
@@ -88,3 +114,7 @@ python track.py footage/input/1.mp4 -o footage/output/1a.mp4 --csv /tmp/1a_diag.
 | `--no-audio` | `False` | Omit source audio from output |
 | `--csv` | `None` | Export per-frame coordinates and diagnostics to CSV |
 | `--max-frames` | `None` | Limit processing to the first N frames |
+| `--cache` | `None` | Path to save/load Pass 1 detections & camera motion cache (`.pkl`) |
+| `--refresh-cache` | `False` | Ignore existing cache file and re-run Pass 1 YOLO detection |
+| `--no-recovery` | `False` | Skip Pass 1.5 zoomed YOLO gap recovery |
+| `--no-render` | `False` | Skip rendering output MP4 (stats + optional `--csv` only) |

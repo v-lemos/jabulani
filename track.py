@@ -33,6 +33,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-audio", action="store_true", help="Do not copy source audio to output")
     parser.add_argument("--csv", default=None, help="Optional diagnostics CSV output path")
     parser.add_argument("--max-frames", type=int, default=None, help="Optional max frame limit")
+    parser.add_argument("--cache", default=None, help="Path to save/load Pass 1 detections & camera motion cache (.pkl)")
+    parser.add_argument("--refresh-cache", action="store_true", help="Ignore existing cache file and re-run Pass 1 YOLO detection")
+    parser.add_argument("--no-recovery", action="store_true", help="Skip Pass 1.5 zoomed YOLO gap recovery (for instant tracker-only runs with --cache)")
+    parser.add_argument("--no-render", action="store_true", help="Skip rendering output MP4 (print stats and write optional --csv only)")
     return parser
 
 
@@ -54,6 +58,10 @@ def main() -> None:
         keep_audio=not args.no_audio,
         csv_path=args.csv,
         max_frames=args.max_frames,
+        cache_path=args.cache,
+        refresh_cache=args.refresh_cache,
+        enable_recovery=not args.no_recovery,
+        render_video=not args.no_render,
     )
     run_pipeline(cfg)
 
