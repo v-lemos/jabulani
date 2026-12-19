@@ -458,7 +458,9 @@ def _build_tracklets(
                     continue
                 if det.motion_energy < mot_static and det.conf < 0.50 and (d_pos > 24.0 or d_pred > 30.0):
                     continue
-                if det.in_person != "none" and det.conf < 0.22 and d_pred > max(26.0, 1.5 * speed * dt + 14.0):
+                if det.in_person != "none" and det.conf < 0.22 and d_pred > max(24.0, 0.45 * speed * dt + 16.0):
+                    continue
+                if dt >= 3 and det.conf < 0.25 and d_pred > max(32.0, 0.45 * speed * dt + 18.0):
                     continue
                 # Allow kicks (larger d_pred) if close to last position, otherwise stay near pred
                 if d_pred > pred_gate and d_pos > max(40.0, 20.0 * dt_30):
@@ -643,10 +645,10 @@ def _extract_airborne_motion_tracklets(
     diag = math.hypot(width, height)
     max_speed = 1.05 * diag / fps
     max_gap = max(5, int(round(0.20 * fps)))
-    min_pts = max(8, int(round(0.28 * fps)))
-    min_span = max(8, int(round(0.28 * fps)))
+    min_pts = max(7, int(round(0.23 * fps)))
+    min_span = max(7, int(round(0.23 * fps)))
     grav_pred = 0.65 * (30.0 / fps) ** 2
-    g_min = -0.10 * (30.0 / fps) ** 2
+    g_min = 0.05 * (30.0 / fps) ** 2
     g_max = 2.40 * (30.0 / fps) ** 2
 
     # Index strong YOLO tracklet positions per frame to avoid duplicating real YOLO tracks
@@ -691,13 +693,21 @@ def _extract_airborne_motion_tracklets(
             speed = math.hypot(tr.vx, tr.vy)
             pred_x = tr.wx + tr.vx * dt
             pred_y = tr.wy + tr.vy * dt + (0.5 * grav_pred * dt * dt if len(tr.points) >= 2 else 0.0)
-            gate = max(20.0, 16.0 * dt_30 + 0.35 * speed * dt)
+            gate = (
+                min(26.0, max(14.0, 6.0 * dt_30 + 0.20 * speed * dt))
+                if len(tr.points) >= 2
+                else max(20.0, 16.0 * dt_30)
+            )
 
             best_i = -1
             best_d = gate
             for i, d in enumerate(cands):
                 if i in used:
                     continue
+                if len(tr.points) >= 2:
+                    nvy_cand = (d.y - tr.wy) / float(dt)
+                    if tr.vy > 0.5 * (30.0 / fps) and nvy_cand < -0.5 * (30.0 / fps):
+                        continue
                 dd = math.hypot(d.x - pred_x, d.y - pred_y)
                 if dd <= best_d:
                     best_d = dd
@@ -788,7 +798,7 @@ def _extract_airborne_motion_tracklets(
         tr = _Tracklet(
             tid=tid,
             points=pts,
-            score=min(7.5, 0.35 * len(pts) + 1.0),
+            score=min(10.0, 0.55 * len(pts) + (3.0 if rms <= 2.0 else 1.0)),
             is_moving=True,
             is_airborne_motion=True,
             net_disp=net_disp,

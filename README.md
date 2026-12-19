@@ -17,13 +17,12 @@ High-recall, camera-motion-aware football (soccer) ball detection and tracking p
 │   ├── video.py              # Faststart H.264 FFmpeg writer & trajectory renderer
 │   └── pipeline.py           # Two-pass streaming pipeline with Pass 1.5 gap recovery
 ├── models/
-│   ├── yolov8m.pt            # Default model (best accuracy/recall)
+│   ├── yolov8m.pt            # Default model (best accuracy/recall, yet heavier)
 │   └── yolov8n.pt            # Optional lightweight fallback
 ├── footage/
-│   ├── input/                # Input match clips (1.mp4 .. 6.mp4)
+│   ├── input/                # Input match clips
 │   ├── cache/                # Local Pass 1 detection caches (*.pkl, gitignored)
-│   └── output/
-│       └── baseline/         # Previous baseline outputs for reference
+│   └── output/               # Rendered tracked videos (default location)
 └── requirements.txt
 ```
 

@@ -402,6 +402,7 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
             r_balls, r_persons = det.detect_local(
                 frm, px, py, roi_size=288, conf=min(0.04, cfg.conf)
             )
+            r_balls = [b for b in r_balls if math.hypot(b.x - px, b.y - py) <= 65.0]
             if r_balls:
                 annotate_detections(r_balls, None, frame_persons[t] or r_persons)
                 frame_detections[t] = deduplicate(frame_detections[t] + r_balls, radius=12.0)
