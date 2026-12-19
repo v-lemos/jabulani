@@ -1,4 +1,4 @@
-# Soccer Ball Tracker
+# Jabulani
 
 High-recall, camera-motion-aware football (soccer) ball detection and tracking pipeline tailored for wide-angle, panning, and zooming match footage.
 
