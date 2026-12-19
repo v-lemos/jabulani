@@ -1,4 +1,8 @@
 .DS_Store
-.venv
-/footage/output/
-__pycache__
+.venv/
+__pycache__/
+*.pyc
+*.csv
+*.tmp
+
+*.mp4
