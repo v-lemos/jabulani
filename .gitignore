@@ -8,3 +8,5 @@ __pycache__/
 *.mp4
 footage/cache/
 *.pkl
+models/.coreml/
+*.mlpackage

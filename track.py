@@ -22,7 +22,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("source", help="Input match video path")
     parser.add_argument("-o", "--out", default="footage/output/tracked.mp4", help="Output video path")
     parser.add_argument("--model", default="models/yolov8m.pt", help="YOLO weights path")
-    parser.add_argument("--device", default="auto", help="Inference device: auto, mps, cuda, or cpu")
+    parser.add_argument("--device", default="auto", help="Inference device: auto, coreml, mps, cuda, or cpu")
+    parser.add_argument(
+        "--backend",
+        choices=["auto", "coreml", "pytorch"],
+        default="auto",
+        help="Detector backend: auto (CoreML on Apple Silicon, PyTorch elsewhere), coreml, or pytorch",
+    )
+    parser.add_argument(
+        "--encoder",
+        choices=["auto", "videotoolbox", "nvenc", "libx264"],
+        default="auto",
+        help="FFmpeg H.264 encoder: auto (VideoToolbox on macOS, NVENC/libx264 elsewhere)",
+    )
     parser.add_argument("--ball-class", type=int, default=None, help="Ball class index (auto-detected if omitted)")
     parser.add_argument("--conf", type=float, default=0.05, help="YOLO ball confidence threshold")
     parser.add_argument("--global-imgsz", type=int, default=1920, help="Full-frame YOLO inference size")
@@ -48,6 +60,8 @@ def main() -> None:
         output=args.out,
         model_path=args.model,
         device=args.device,
+        backend=args.backend,
+        encoder=args.encoder,
         ball_class=args.ball_class,
         conf=args.conf,
         global_imgsz=args.global_imgsz,

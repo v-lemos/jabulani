@@ -51,6 +51,16 @@ Running `yolov8m.pt` natively at `imgsz=1920` for global scans (combined with fa
 
 ---
 
+## Hardware Acceleration (Mac & Google Colab)
+
+The same codebase auto-selects hardware acceleration per platform with no extra flags:
+
+- **Apple Silicon (macOS):** Automatically exports and caches FP16 **CoreML** `.mlpackage` models under `models/.coreml/` (gitignored) to run YOLO on the **Apple Neural Engine** (`local=640x640`, rectangular aspect-matched `global`), encodes video with **VideoToolbox** (`h264_videotoolbox`), and overlaps video decode + optical flow via background prefetch threads.
+- **Google Colab / Linux (CUDA):** Automatically runs PyTorch **FP16** on CUDA and uses **NVENC** (`h264_nvenc`) when available, falling back cleanly to `libx264`.
+- **Caches are portable:** `.pkl` caches generated on Colab load directly on Mac and vice versa.
+
+---
+
 ## Setup & Usage
 
 Activate the existing virtual environment (or install from `requirements.txt`):
@@ -103,7 +113,9 @@ Nearly all runtime (~99%) is **Pass 1** (YOLO detection + camera motion estimati
 | `source` | *(required)* | Input video path |
 | `-o`, `--out` | `footage/output/tracked.mp4` | Output video path |
 | `--model` | `models/yolov8m.pt` | YOLO weights path |
-| `--device` | `auto` | Inference device (`auto`, `mps`, `cuda`, `cpu`) |
+| `--device` | `auto` | Inference device (`auto`, `coreml`, `mps`, `cuda`, `cpu`) |
+| `--backend` | `auto` | Detector backend (`auto`, `coreml`, `pytorch`) |
+| `--encoder` | `auto` | FFmpeg H.264 encoder (`auto`, `videotoolbox`, `nvenc`, `libx264`) |
 | `--conf` | `0.05` | YOLO ball confidence threshold |
 | `--global-imgsz` | `1920` | Full-frame global scan resolution |
 | `--local-roi` | `384` | Local pursuit crop size (pixels) |

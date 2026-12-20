@@ -5,6 +5,8 @@ import csv
 import math
 import os
 import pickle
+import queue
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -33,6 +35,8 @@ class TrackerConfig:
     output: str = "footage/output/tracked.mp4"
     model_path: str = "models/yolov8m.pt"
     device: str = "auto"
+    backend: str = "auto"
+    encoder: str = "auto"
     ball_class: Optional[int] = None
     conf: float = 0.05
     global_imgsz: int = 1920
@@ -231,6 +235,157 @@ def _process_pass1_frame(
     return combined, persons, last_global_frame
 
 
+_EOF = object()
+
+
+class _Pass1Prefetcher:
+    """Background reader that overlaps video decode + CMC optical flow with YOLO."""
+
+    def __init__(
+        self,
+        source: str,
+        cam_est: CameraMotionEstimator,
+        max_frames: Optional[int] = None,
+        queue_size: int = 6,
+    ):
+        self.source = source
+        self.cam_est = cam_est
+        self.max_frames = max_frames
+        self._queue: queue.Queue = queue.Queue(maxsize=max(2, queue_size))
+        self._stop = threading.Event()
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        cap = cv2.VideoCapture(self.source)
+        try:
+            if not cap.isOpened():
+                raise FileNotFoundError(f"Cannot open input video: {self.source}")
+            ok, prev_frame = cap.read()
+            if not ok:
+                return
+            if not self._put((prev_frame, None, (0.0, 0.0, 0.0))):
+                return
+            count = 1
+            while not self._stop.is_set():
+                if self.max_frames is not None and count >= self.max_frames:
+                    break
+                ok, curr_frame = cap.read()
+                if not ok:
+                    break
+                m_prev, dx, dy, inl = self.cam_est.estimate_pair(prev_frame, curr_frame)
+                if not self._put((curr_frame, m_prev, (dx, dy, inl))):
+                    return
+                prev_frame = curr_frame
+                count += 1
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            cap.release()
+            while True:
+                try:
+                    self._queue.put(_EOF, timeout=0.1)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def next_item(
+        self,
+    ) -> Optional[Tuple[np.ndarray, Optional[np.ndarray], Tuple[float, float, float]]]:
+        item = self._queue.get()
+        if item is _EOF:
+            if self._error is not None:
+                raise self._error
+            return None
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=5.0)
+
+
+class _FrameReader:
+    """Background video decoder that overlaps disk decode with rendering/encoding."""
+
+    def __init__(self, source: str, max_frames: Optional[int] = None, queue_size: int = 8):
+        self.source = source
+        self.max_frames = max_frames
+        self._queue: queue.Queue = queue.Queue(maxsize=max(2, queue_size))
+        self._stop = threading.Event()
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run(self) -> None:
+        cap = cv2.VideoCapture(self.source)
+        try:
+            if not cap.isOpened():
+                raise FileNotFoundError(f"Cannot open input video: {self.source}")
+            count = 0
+            while not self._stop.is_set():
+                if self.max_frames is not None and count >= self.max_frames:
+                    break
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                if not self._put(frame):
+                    return
+                count += 1
+        except BaseException as exc:
+            self._error = exc
+        finally:
+            cap.release()
+            while True:
+                try:
+                    self._queue.put(_EOF, timeout=0.1)
+                    break
+                except queue.Full:
+                    if self._stop.is_set():
+                        break
+
+    def next_frame(self) -> Optional[np.ndarray]:
+        item = self._queue.get()
+        if item is _EOF:
+            if self._error is not None:
+                raise self._error
+            return None
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        self._thread.join(timeout=5.0)
+
+
 def run_pipeline(cfg: TrackerConfig) -> dict:
     """Execute the full ball detection, global trajectory optimization, and rendering pipeline."""
     t_start = time.time()
@@ -255,6 +410,8 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
             detector = BallDetector(
                 model_path=cfg.model_path,
                 device=cfg.device,
+                backend=cfg.backend,
+                frame_size=(width, height),
                 ball_class=cfg.ball_class,
                 local_roi_size=cfg.local_roi,
                 local_imgsz=cfg.local_imgsz,
@@ -278,7 +435,7 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
         det = _get_detector()
         print(
             f"[INIT] {cfg.source} ({width}x{height} @ {fps:.2f}fps, ~{reported_frames} frames) | "
-            f"model={cfg.model_path} | device={det.device} | ball_cls={det.ball_class}"
+            f"model={cfg.model_path} | backend={det.backend_label} | ball_cls={det.ball_class}"
         )
 
         cam_est = CameraMotionEstimator(target_width=640)
@@ -290,76 +447,78 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
         cam_transforms = []
         cam_shifts = []
 
-        # --- PASS 1: Streaming 3-frame buffer detection & camera motion ---
-        cap = cv2.VideoCapture(cfg.source)
-        ok, f0 = cap.read()
-        if not ok:
-            cap.release()
-            raise RuntimeError("Failed to read first frame from input video")
+        # --- PASS 1: Streaming 3-frame buffer with async decode + CMC prefetch ---
+        prefetcher = _Pass1Prefetcher(cfg.source, cam_est, max_frames=cfg.max_frames)
+        try:
+            first = prefetcher.next_item()
+            if first is None:
+                raise RuntimeError("Failed to read first frame from input video")
+            f0, m0, s0 = first
 
-        buf: List[Optional[np.ndarray]] = [None, f0, None]
-        m_curr: Optional[np.ndarray] = None
-        cam_transforms.append(None)
-        cam_shifts.append((0.0, 0.0, 0.0))
+            buf: List[Optional[np.ndarray]] = [None, f0, None]
+            m_curr: Optional[np.ndarray] = m0
+            cam_transforms.append(m0)
+            cam_shifts.append(s0)
 
-        ok_next, f_next = cap.read()
-        if ok_next and (cfg.max_frames is None or cfg.max_frames > 1):
-            buf[2] = f_next
-            m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(f0, f_next)
-            cam_transforms.append(m_next)
-            cam_shifts.append((dx_n, dy_n, inl_n))
-        else:
-            m_next = None
-
-        idx = 0
-        last_global = -10**9
-        while buf[1] is not None:
-            if cfg.max_frames is not None and idx >= cfg.max_frames:
-                break
-
-            dets, persons, last_global = _process_pass1_frame(
-                idx=idx,
-                f_prev=buf[0],
-                f_curr=buf[1],
-                f_next=buf[2],
-                m_prev=m_curr,
-                m_next_fwd=m_next,
-                detector=det,
-                guide=guide,
-                global_interval_frames=global_interval_frames,
-                last_global_frame=last_global,
-                scan_all_frames=cfg.scan_all_frames,
-            )
-            frame_detections.append(dets)
-            frame_persons.append(persons)
-
-            idx += 1
-            if idx % 50 == 0:
-                print(f"  [Pass 1] Processed {idx}/{reported_frames} frames...")
-
-            if buf[2] is None or (cfg.max_frames is not None and idx >= cfg.max_frames):
-                break
-
-            # Advance sliding window
-            buf[0] = buf[1]
-            buf[1] = buf[2]
-            m_curr = m_next
-
-            if cfg.max_frames is not None and idx + 1 >= cfg.max_frames:
-                buf[2] = None
-                m_next = None
+            second = prefetcher.next_item() if (cfg.max_frames is None or cfg.max_frames > 1) else None
+            if second is not None:
+                f_next, m_next, s_next = second
+                buf[2] = f_next
+                cam_transforms.append(m_next)
+                cam_shifts.append(s_next)
             else:
-                ok_more, f_more = cap.read()
-                if ok_more:
-                    buf[2] = f_more
-                    m_next, dx_n, dy_n, inl_n = cam_est.estimate_pair(buf[1], f_more)
-                    cam_transforms.append(m_next)
-                    cam_shifts.append((dx_n, dy_n, inl_n))
-                else:
+                m_next = None
+
+            idx = 0
+            last_global = -10**9
+            while buf[1] is not None:
+                if cfg.max_frames is not None and idx >= cfg.max_frames:
+                    break
+
+                dets, persons, last_global = _process_pass1_frame(
+                    idx=idx,
+                    f_prev=buf[0],
+                    f_curr=buf[1],
+                    f_next=buf[2],
+                    m_prev=m_curr,
+                    m_next_fwd=m_next,
+                    detector=det,
+                    guide=guide,
+                    global_interval_frames=global_interval_frames,
+                    last_global_frame=last_global,
+                    scan_all_frames=cfg.scan_all_frames,
+                )
+                frame_detections.append(dets)
+                frame_persons.append(persons)
+
+                idx += 1
+                if idx % 50 == 0:
+                    print(f"  [Pass 1] Processed {idx}/{reported_frames} frames...")
+
+                if buf[2] is None or (cfg.max_frames is not None and idx >= cfg.max_frames):
+                    break
+
+                # Advance sliding window
+                buf[0] = buf[1]
+                buf[1] = buf[2]
+                m_curr = m_next
+
+                if cfg.max_frames is not None and idx + 1 >= cfg.max_frames:
                     buf[2] = None
                     m_next = None
-
-        cap.release()
+                else:
+                    more = prefetcher.next_item()
+                    if more is not None:
+                        f_more, m_n, s_n = more
+                        buf[2] = f_more
+                        m_next = m_n
+                        cam_transforms.append(m_n)
+                        cam_shifts.append(s_n)
+                    else:
+                        buf[2] = None
+                        m_next = None
+        finally:
+            prefetcher.close()
         n_frames = len(frame_detections)
         cam_transforms = cam_transforms[:n_frames]
         cam_shifts = cam_shifts[:n_frames]
@@ -418,14 +577,20 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
     csv_rows = []
     if cfg.render_video:
         writer = FastVideoWriter(
-            cfg.output, fps, width, height, cfg.source if cfg.keep_audio else None
+            cfg.output,
+            fps,
+            width,
+            height,
+            cfg.source if cfg.keep_audio else None,
+            encoder=cfg.encoder,
         )
+        print(f"  [Pass 2] Rendering {n_frames} frames with {writer.encoder_name}...")
         trail: deque = deque(maxlen=max(12, int(round(1.2 * fps))))
-        cap = cv2.VideoCapture(cfg.source)
+        reader = _FrameReader(cfg.source, max_frames=n_frames)
         try:
             for t in range(n_frames):
-                ok, frm = cap.read()
-                if not ok:
+                frm = reader.next_frame()
+                if frm is None:
                     break
                 m = cam_transforms[t] if t < len(cam_transforms) else None
                 if m is not None and trail:
@@ -468,7 +633,7 @@ def run_pipeline(cfg: TrackerConfig) -> dict:
                     )
                 )
         finally:
-            cap.release()
+            reader.close()
             writer.release()
     else:
         for t in range(n_frames):
